@@ -43,6 +43,13 @@ const WHISPER_BIN = path.join(STT_DIR, 'whisper.cpp', 'build', 'bin', 'whisper-c
 const WHISPER_MODEL = process.env.WHISPER_MODEL || path.join(STT_DIR, 'whisper.cpp', 'models', 'ggml-small-q5_1.bin');
 const WHISPER_FAST_MODEL = path.join(STT_DIR, 'whisper.cpp', 'models', 'ggml-base.bin');
 const WHISPER_LANG = process.env.WHISPER_LANG || 'ru';   // 'auto' — на 4–5 с дольше
+// Основной движок — GigaAM v3 (Сбер, MIT) через onnx-asr на CPU: русскую речь, числа и названия слышит заметно
+// точнее whisper, ставит знаки препинания и идёт в разы быстрее. Whisper остаётся запасным на случай сбоя.
+// STT_ENGINE=whisper в окружении службы возвращает только whisper.
+const GIGA_PY = path.join(STT_DIR, 'gigaam-venv', 'bin', 'python');
+const GIGA_SCRIPT = path.join(STT_DIR, 'giga_asr.py');
+const gigaReady = () => process.env.STT_ENGINE !== 'whisper' && fs.existsSync(GIGA_PY) && fs.existsSync(GIGA_SCRIPT);
+const whisperReady = () => fs.existsSync(WHISPER_BIN) && fs.existsSync(WHISPER_MODEL);
 const LONG_AUDIO_S = 120;            // длиннее — быстрая base, иначе ждать дольше самой задачи
 const VOICE_MAX = 20 * 1024 * 1024;  // больше Telegram ботам всё равно не отдаёт
 
@@ -76,7 +83,7 @@ const NO_AGENT_ENV = {
   CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: '1',
 };
 
-const BOT_VERSION = '2026-10-30.1';
+const BOT_VERSION = '2026-12-07.2';
 
 // Режим плана: тот же английский для экономии, что и у остальных подсказок
 const PLAN_EN = 'Plan mode: change nothing and run no command that modifies anything. Study the code and data, then give a ' +
@@ -85,12 +92,9 @@ const PLAN_EN = 'Plan mode: change nothing and run no command that modifies anyt
 
 /** «Что нового» после обновления: про перевод — по тому, включён ли он на самом деле. */
 function whatsNew() {
-  const head = '♻️ <b>Бот обновлён</b>\n\n🗄 <b>Копии бесед:</b> в 12:00 и 00:00 бот присылает архив всех бесед в этот чат (первая копия полная, дальше только изменения), по команде — /backup.\n' +
-    '📝 Режим плана теперь и командой /plan. Убраны редко нужные команды: состояние, прогрев, беседы проекта, сжать, git, начать заново, помощь.\n' +
-    `📉 Расход лимита: беседа сжимается по заполнению с ~${kTok(Math.max(COMPACT_WINDOW - 30000, 0))} токенов, а перед паузой — уже от ${kTok(COOL_COMPACT_MIN)} (было 80 тыс.): холодный старт после паузы и каждый шаг дешевле.\n\n`;
-  if (!translateOn()) {
-    return `${head}🌐 В боте есть перевод: сообщения уходят к Claude по-английски, а ответы возвращаются по-русски, ` +
-      `так лимит тает медленнее. Сейчас он выключен — включить и проверить: /translate.`;
+  const head = '♻️ <b>Бот обновлён</b>\n\n🗜 <b>Сжатие контекста:</b> под каждым ответом и в /status есть кнопка «Сжать контекст» (на ней видно текущий объём), работает и команда /compact.\n📏 <b>Окно контекста — 200к:</b> беседа сжимается сама ближе к 170к токенов. Учтите: чем длиннее беседа, тем дороже каждое сообщение.\n📂 <b>/project</b> показывает только проекты с беседами, остальные папки — по кнопке «Остальные папки».\n🎙 Голосовые распознаёт GigaAM от Сбера (whisper — запасной).\n\n';
+  if (!translateOn() || state.trAnnounced) {
+    return head.trim();
   }
   const who = trBackend() === 'cli'
     ? 'Переводит Haiku по вашей подписке Claude — ключи и доплаты не нужны, а один перевод стоит доли процента лимита.'
@@ -1931,8 +1935,14 @@ function plural(n, one, few, many) {
   return a >= 2 && a <= 4 && (b < 12 || b > 14) ? few : many;
 }
 
+/** Кнопка сжатия беседы: на ней сразу видно, сколько токенов в контексте сейчас. */
+function compactButton() {
+  const ctx = lastContext();
+  return { text: ctx ? `🗜 Сжать контекст · ${kTok(ctx)}` : '🗜 Сжать контекст', callback_data: 'act:compact' };
+}
+
 /**
- * Кнопки под ответом. На тяжёлой беседе добавляем сжатие: именно её объём
+ * Кнопки под ответом. Сжатие — всегда под рукой: объём беседы
  * оплачивается заново при каждом холодном старте.
  */
 function taskKeyboard({ original = false, plan = false } = {}) {
@@ -1940,7 +1950,8 @@ function taskKeyboard({ original = false, plan = false } = {}) {
   // Ответ пришёл через переводчика — оригинал под рукой, если перевод кажется кривым
   if (original) rows.push([{ text: '🇬🇧 Оригинал ответа', callback_data: 'act:orig' }]);
   if (plan) rows.unshift([{ text: '▶️ Выполнить план', callback_data: 'act:planrun' }]);
-  return rows.length ? { inline_keyboard: rows } : undefined;
+  rows.push([compactButton()]);
+  return { inline_keyboard: rows };
 }
 
 /**
@@ -1994,13 +2005,24 @@ function stopChild(reason) {
 
 // ─────────────────────────── Экраны ───────────────────────────
 
-async function screenProjects() {
+/** Есть ли у проекта хоть одна беседа (файл сессии Claude Code). Читаем только каталог, файлы не открываем. */
+function hasConversation(projectPath) {
+  try { return fs.readdirSync(sessionDir(projectPath)).some((f) => f.endsWith('.jsonl')); } catch { return false; }
+}
+
+async function screenProjects(all = false) {
   const projects = discoverProjects();
-  const names = Object.keys(projects).sort();
+  const every = Object.keys(projects).sort();
+  // Основной список короткий: текущий проект и те, где есть беседа. Остальные папки (рабочие каталоги задач и
+  // скриптов) никуда не делись — они за кнопкой «Остальные папки».
+  const names = all ? every : every.filter((n) => projects[n] === state.activeProject || hasConversation(projects[n]));
+  const hidden = every.length - names.length;
   const rows = names.map((n) => [{
     text: `${projects[n] === state.activeProject ? '✅ ' : '📁 '}${n}`,
     callback_data: `p:${n}`,
   }]);
+  if (hidden > 0) rows.push([{ text: `📂 Остальные папки (${hidden})`, callback_data: 'act:allprojects' }]);
+  if (all) rows.push([{ text: '⬅️ Только с беседами', callback_data: 'act:projects' }]);
   rows.push([{ text: '➕ Создать проект', callback_data: 'act:newprojhelp' }]);
   rows.push([{ text: '⧉ Клонировать из git', callback_data: 'act:clonehelp' }]);
 
@@ -2011,7 +2033,7 @@ async function screenProjects() {
       { reply_markup: { inline_keyboard: rows } }
     );
   }
-  return send(`📂 <b>Проекты</b>\n\nТекущий: <b>${esc(pName())}</b>`,
+  return send(`📂 <b>Проекты${all ? ' — все папки' : ''}</b>\n\nТекущий: <b>${esc(pName())}</b>`,
     { reply_markup: { inline_keyboard: rows } });
 }
 
@@ -2411,7 +2433,7 @@ async function screenStatus() {
   if (ctx) {
     const win = viaGem ? GEMINI_COMPACT_WINDOW : COMPACT_WINDOW;
     const share = Math.round((ctx / win) * 100);
-    const mark = viaGem ? (share >= 85 ? '🔴' : share >= 60 ? '🟡' : '🟢') : ctx >= CTX_LIMIT ? '🔴' : ctx >= CTX_LIMIT * 0.6 ? '🟡' : '🟢';
+    const mark = share >= 85 ? '🔴' : share >= 60 ? '🟡' : '🟢';
     L.push(`${mark} Контекст: <b>${kTok(ctx)}</b> из ${kTok(win)} (${share}%)`);
     if (viaGem) {
       if (share >= 85) L.push('<i>Скоро Claude Code сожмёт беседу сам: у Gemini запрос длиннее 200к токенов вдвое дороже</i>');
@@ -2445,7 +2467,8 @@ async function screenStatus() {
   const today = state.usage.byDay[new Date().toISOString().slice(0, 10)];
   if (today) L.push(`📋 Задач сегодня: ${today.tasks}`);
 
-  return send(L.join('\n'));
+  return send(L.join('\n'), state.activeProject && state.sessions[state.activeProject]
+    ? { reply_markup: { inline_keyboard: [[compactButton()]] } } : undefined);
 }
 
 const WARM_CHOICES = [0, 2, 4, 6, 8, 12];
@@ -2609,7 +2632,6 @@ const HELP =
 /newproject имя — создать новый проект
 /model — модель (Claude, а при ключе Google ещё и Gemini), усилие, режим
 /plan — режим плана: включить / выключить
-/translate — перевод на английский и обратно: дешевле по токенам
 /limits — остаток лимитов подписки
 /backup — копия всех бесед в чат прямо сейчас (сама приходит в 12:00 и 00:00)
 /stop — прервать задачу и очистить очередь
@@ -2623,7 +2645,7 @@ const HELP =
 Пришлите картинку — Claude её посмотрит. Подпись к фото становится задачей: «что тут не так?» вместе со скриншотом работает как надо. Несколько фото — альбомом или подряд — уходят одной задачей; текст, дописанный следом в течение нескольких секунд, тоже. Файлы — логи, PDF, что угодно до 20 МБ.
 
 <b>Голос и видео</b>
-Голосовые и аудио распознаю в текст (whisper на сервере, без интернета и ключей) — расшифровка показывается, чтобы было видно, что услышано. Кружки и видео — тоже речь плюс кадры: Claude видит, что вы показываете.
+Голосовые и аудио распознаю в текст (GigaAM от Сбера на сервере, без интернета и ключей; whisper — запасной) — расшифровка показывается, чтобы было видно, что услышано. Кружки и видео — тоже речь плюс кадры: Claude видит, что вы показываете.
 
 <b>Перевод</b>
 Сообщения уходят к Claude по-английски, а ответы возвращаются по-русски: кириллица стоит Claude дороже английского (по замерам на журналах бота экономия порядка 10% расхода, точную цифру покажет /translate). Переводит Haiku по вашей подписке (или DeepSeek, если в настройках сервера есть его ключ). Под ответом есть кнопка «Оригинал». Включить, выключить и проверить — /translate.
@@ -3005,6 +3027,7 @@ async function cmdCompact() {
   if (!state.sessions[state.activeProject]) return send('💤 Сжимать нечего — беседа ещё не начата');
   if (isBusy()) return send('⏳ Идёт задача, дождитесь её завершения');
 
+  const before = lastContext();
   const wait = await send('🗜 Сжимаю беседу — Claude пересказывает историю коротко…');
   const started = Date.now();
   const res = await ask('/compact', null);
@@ -3018,6 +3041,7 @@ async function cmdCompact() {
   const after = listSessions(state.activeProject).find((s) => s.id === state.sessions[state.activeProject]);
   if (wait) await edit(wait.message_id,
     `✅ <b>Беседа сжата</b> за ${fmtDur(secs)}\n\n` +
+    (before ? `Контекст был <b>${kTok(before)}</b> токенов, новый размер покажет следующий ответ.\n` : '') +
     (after ? `Размер истории: ${fmtSize(after.size)}\n\n` : '') +
     `<i>Суть разговора сохранена, лишние подробности убраны. ` +
     `Дальше ответы будут быстрее и дешевле по лимиту.</i>`);
@@ -3217,6 +3241,8 @@ async function handleCallback(cq) {
   }
   if (data === 'act:limits') return screenUsage(true); // кнопка — всегда свежие данные
   if (data === 'act:compact') return cmdCompact();
+  if (data === 'act:allprojects') return screenProjects(true);
+  if (data === 'act:projects') return screenProjects();
   if (data === 'act:newask') return askNewSession();
   if (data === 'act:newyes') return cmdNew();
   if (data === 'act:cancelnew') return send('↩️ Отменено — беседа продолжается.');
@@ -3402,7 +3428,7 @@ async function videoFrames(src, secs, max, side) {
   } finally { rm(...files); }
 }
 
-const sttReady = () => fs.existsSync(WHISPER_BIN) && fs.existsSync(FFMPEG_BIN) && fs.existsSync(WHISPER_MODEL);
+const sttReady = () => fs.existsSync(FFMPEG_BIN) && (gigaReady() || whisperReady());
 
 // Тишину и шум whisper «слышит» как титры роликов, на которых учился
 const NOT_SPEECH = /^(продолжение следует|субтитры (сделал|создавал|подготовил|делал)|редактор субтитров|корректор|спасибо за (просмотр|внимание)|подписывайтесь|до (новых )?встреч)/i;
@@ -3414,7 +3440,7 @@ function cleanTranscript(raw) {
   return t.split(/(?<=[.!?…])\s+/).filter((s) => s && !NOT_SPEECH.test(s)).join(' ').trim();
 }
 
-/** Речь → текст через whisper.cpp. Длительность — по размеру WAV: 16 кГц × 16 бит = 32 000 байт/с. */
+/** Речь → текст: GigaAM, при сбое — whisper.cpp. Длительность — по размеру WAV: 16 кГц × 16 бит = 32 000 байт/с. */
 async function transcribe(src) {
   const wav = `${src}.wav`;
   try {
@@ -3422,6 +3448,17 @@ async function transcribe(src) {
                   '-c:a', 'pcm_s16le', wav], 180000);
     const secs = Math.max(0, (fs.statSync(wav).size - 44) / 32000);
     if (secs < 0.5) return { text: '', secs };
+    const cut = secs >= AUDIO_MAX_S - 1;
+    if (gigaReady()) {
+      try {
+        // ~10× быстрее реального времени на 4 потоках, плюс 3–6 с на запуск и загрузку модели; запас по времени большой
+        const out = await run(GIGA_PY, [GIGA_SCRIPT, wav], Math.min(20 * 60000, 90000 + secs * 1500));
+        return { text: out.replace(/\s+/g, ' ').trim(), secs, cut, engine: 'GigaAM' };
+      } catch (e) {
+        log('WARN', `GigaAM не справился, распознаю через whisper: ${e.message}`);
+        if (!whisperReady()) throw e;
+      }
+    }
     const model = secs > LONG_AUDIO_S && fs.existsSync(WHISPER_FAST_MODEL) ? WHISPER_FAST_MODEL : WHISPER_MODEL;
     // -bs 1 -bo 1 — жадный поиск вместо лучевого: на одном ядре заметно быстрее;
     // -sns — не выдумывать [музыку] и прочие неречевые пометки.
@@ -3431,7 +3468,7 @@ async function transcribe(src) {
     // 50 позиций на секунду с запасом, кратно 64. Короткие голосовые так заметно быстрее.
     if (secs < 28) args.push('-ac', String(Math.min(1500, Math.ceil(((secs + 2) * 50) / 64) * 64)));
     const out = await run(WHISPER_BIN, args, Math.min(30 * 60000, 120000 + secs * 3000));
-    return { text: cleanTranscript(out), secs, cut: secs >= AUDIO_MAX_S - 1 };
+    return { text: cleanTranscript(out), secs, cut, engine: 'whisper' };
   } finally { rm(wav); }
 }
 
@@ -3510,7 +3547,7 @@ async function buildPart(msg, m, say) {
 
     const bits = [`${TITLE[m.kind]} ${clock(secs)}`];
     if (heard) {
-      bits.push(`речь расшифрована whisper — в словах возможны ошибки` +
+      bits.push(`речь расшифрована ${speech.engine || 'whisper'} — в словах возможны ошибки` +
                 (speech.cut ? `, распознаны первые ${AUDIO_MAX_S / 60} мин` : ''));
     } else if (!av) bits.push(m.mute ? 'без звука' : 'речи нет');
     if (frames.length) {
@@ -3734,8 +3771,8 @@ process.on('uncaughtException', (e) => log('ERROR', `Необработанно�
     { command: 'newproject', description: '➕ создать проект' },
     { command: 'model', description: '🤖 модель и режим' },
     { command: 'plan', description: '📝 режим плана' },
-    { command: 'translate', description: '🌐 перевод: экономия токенов' },
     { command: 'limits', description: '📈 остаток лимитов' },
+    { command: 'compact', description: '🗜 сжать контекст' },
     { command: 'backup', description: '🗄 копия бесед в чат' },
     { command: 'stop', description: '⛔ остановить задачу' },
   ] }).catch(() => {});

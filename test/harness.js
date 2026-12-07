@@ -892,7 +892,7 @@ let c14r = 0;
   await waitFor('старт', () => texts().some((t) => t.includes('Бот обновлён')));
   { const cmds = calls.find((c) => c.method === 'setMyCommands').payload.commands.map((c) => c.command);
     check('меню: есть /plan и /backup', cmds.includes('plan') && cmds.includes('backup'), cmds);
-    check('меню: нет убранных команд', !['status', 'warm', 'sessions', 'compact', 'git', 'new', 'help'].some((c) => cmds.includes(c)), cmds); }
+    check('меню: нет убранных команд', !['status', 'warm', 'sessions', 'git', 'new', 'help'].some((c) => cmds.includes(c)), cmds); }
 
   out('1. Задача и прогрев');
   button('p:demo');
@@ -1231,9 +1231,9 @@ let c14r = 0;
   check('в итоге указано время больше часа', after13.some((t) => /✅ 1 ч \d+ мин/.test(t)), after13);
 
   out('14. Перевод через DeepSeek (по ключу — необязательный запасной вариант)');
-  check('меню: есть /translate', calls.find((c) => c.method === 'setMyCommands').payload.commands.some((c) => c.command === 'translate'));
-  check('«что нового» рассказывает про перевод и куда его включать',
-    texts().some((t) => t.includes('Бот обновлён') && t.includes('Сейчас он выключен') && t.includes('/translate')), texts().filter((t) => t.includes('Бот обновлён')));
+  check('меню: есть /compact', calls.find((c) => c.method === 'setMyCommands').payload.commands.some((c) => c.command === 'compact'));
+  check('«что нового» рассказывает про сжатие контекста',
+    texts().some((t) => t.includes('Бот обновлён') && t.includes('Сжатие контекста')), texts().filter((t) => t.includes('Бот обновлён')));
   check('ключ DeepSeek есть, а перевод выключен: DeepSeek не трогали', ds.length === 0, ds.length);
   check('перевод выключен: переводчик через Claude Code тоже не запускался', trRuns.length === 0, trRuns.length);
   const sentFrom = (from) => calls.slice(from).filter((x) => x.method === 'sendMessage');

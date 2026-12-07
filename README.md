@@ -127,6 +127,23 @@ bash models/download-ggml-model.sh base
 
 Для ARM-сервера замените `amd64` на `arm64` в ссылке на ffmpeg. Язык по умолчанию русский, меняется через `WHISPER_LANG` в `/etc/claude-tg-bot.env`. После изменения настроек выполните `systemctl restart claude-tg-bot`.
 
+### Точнее на русском: GigaAM (необязательно)
+
+Если рядом с whisper поставить GigaAM v3 от Сбера (MIT, на CPU, без ключей), бот будет распознавать им: русские слова и числа выходят точнее, знаки препинания расставлены, работает в разы быстрее. При сбое или если GigaAM не установлен, бот сам переходит на whisper. `STT_ENGINE=whisper` в `/etc/claude-tg-bot.env` возвращает только whisper.
+
+```bash
+sudo -iu claudebot bash -c '
+set -e
+D=/var/lib/claude-tg-bot/stt
+python3 -m venv $D/gigaam-venv
+$D/gigaam-venv/bin/pip install onnx-asr[cpu,hub] numpy
+cp /opt/claude-tg-bot/giga_asr.py $D/giga_asr.py
+HF_HOME=$D/hf $D/gigaam-venv/bin/python -c "import onnx_asr; onnx_asr.load_model(\"gigaam-v3-e2e-rnnt\", quantization=\"int8\"); onnx_asr.load_vad(\"silero\")"
+'
+```
+
+Последняя команда один раз скачивает модель в кэш, дальше распознавание идёт без интернета.
+
 ## Перевод на английский (включён по умолчанию)
 
 Кириллица обходится Claude заметно дороже английского: по замеру на беседах этого бота около 0,85 токена на русский символ против 0,26 на английский, а выхлоп к тому же стоит впятеро дороже ввода. Поэтому бот переводит ваше сообщение на английский перед отправкой Claude, а ответ Claude переводит обратно на русский.
