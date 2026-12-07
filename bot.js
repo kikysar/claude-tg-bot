@@ -86,7 +86,7 @@ const NO_AGENT_ENV = {
   CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: '1',
 };
 
-const BOT_VERSION = '2026-12-07.3';
+const BOT_VERSION = '2026-12-07.4';
 
 // Режим плана: тот же английский для экономии, что и у остальных подсказок
 const PLAN_EN = 'Plan mode: change nothing and run no command that modifies anything. Study the code and data, then give a ' +
@@ -95,7 +95,7 @@ const PLAN_EN = 'Plan mode: change nothing and run no command that modifies anyt
 
 /** «Что нового» после обновления: про перевод — по тому, включён ли он на самом деле. */
 function whatsNew() {
-  const head = '♻️ <b>Бот обновлён</b>\n\n🗜 <b>Сжатие контекста:</b> под каждым ответом и в /status есть кнопка «Сжать контекст» (на ней видно текущий объём), работает и команда /compact.\n📏 <b>Окно контекста — 200к:</b> беседа сжимается сама ближе к 170к токенов. Учтите: чем длиннее беседа, тем дороже каждое сообщение.\n📂 <b>/project</b> показывает только проекты с беседами, остальные папки — по кнопке «Остальные папки».\n🎙 Голосовые распознаёт GigaAM от Сбера (whisper — запасной). Если GigaAM ещё не стоит, бот сам скачает его в фоне, около 0,5 ГБ: напишу, когда будет готов.\n\n';
+  const head = '♻️ <b>Бот обновлён</b>\n\n🗜 <b>Сжатие контекста:</b> под каждым ответом и в /status есть кнопка «Сжать контекст» (на ней видно текущий объём), работает и команда /compact.\n📏 <b>Окно контекста — 200к:</b> беседа сжимается сама ближе к 170к токенов. Учтите: чем длиннее беседа, тем дороже каждое сообщение.\n📂 <b>/project</b> показывает только проекты с беседами, остальные папки — по кнопке «Остальные папки».\n🌐 Перевод на английский выключен: сообщения и ответы идут по-русски, без кнопки «Оригинал».\n🎙 Голосовые распознаёт GigaAM от Сбера (whisper — запасной). Если GigaAM ещё не стоит, бот сам скачает его в фоне, около 0,5 ГБ: напишу, когда будет готов.\n\n';
   if (!translateOn() || state.trAnnounced) {
     return head.trim();
   }
@@ -585,10 +585,10 @@ const trKey = () => String(TR_KEY_VARS.map((v) => process.env[v]).find(Boolean) 
  */
 function trBackend() {
   const want = String(process.env.TRANSLATE_BACKEND || '').trim().toLowerCase();
-  if (want === 'off') return 'none';
   if (want === 'cli') return 'cli';
   if (want === 'api') return trKey() ? 'api' : 'none';
-  return trKey() ? 'api' : 'cli';
+  if (want === 'auto') return trKey() ? 'api' : 'cli';
+  return 'none';   // по умолчанию перевода нет: включается только строкой TRANSLATE_BACKEND в настройках сервера
 }
 /**
  * Переводить ли: включено в боте и есть чем. Сбои переводчика на это не влияют — иначе процесс Claude перезапускался бы.
@@ -2406,9 +2406,10 @@ async function screenStatus() {
   L.push(`⚙️ Режим: <b>${{ talk: '💬 обсуждение', plan: '📝 план' }[state.mode] || '🛠 разработка'}</b>`);
   {
     const be = trBackend();
-    const off = String(process.env.TRANSLATE_BACKEND || '').trim().toLowerCase() === 'off';
-    L.push(viaGem ? '🌐 Перевод: <b>не нужен</b> — с Gemini сообщения идут по-русски, как написаны'
-      : be === 'none' ? `🌐 Перевод: <b>${off ? 'отключён на сервере' : 'нет ключа DeepSeek'}</b>`
+    const want = String(process.env.TRANSLATE_BACKEND || '').trim().toLowerCase();
+    // Перевода на сервере нет (по умолчанию) — строки про него не показываем
+    if (be !== 'none' || want === 'api') L.push(viaGem ? '🌐 Перевод: <b>не нужен</b> — с Gemini сообщения идут по-русски, как написаны'
+      : be === 'none' ? '🌐 Перевод: <b>нет ключа DeepSeek</b>'
       : `🌐 Перевод: <b>${translateOn() ? 'включён' : 'выключен'}</b> • ${be === 'cli' ? 'Haiku по подписке' : 'DeepSeek'}`);
   }
   const alive = engine && engine.key === engineKey();
@@ -2523,8 +2524,12 @@ async function screenTranslate() {
     'Кириллица обходится Claude примерно в 0,85 токена на символ против 0,26 у английского, ' +
     'а выхлоп ещё и стоит впятеро дороже ввода, поэтому по-английски лимит тает заметно медленнее.';
   if (be === 'none') {
-    const off = String(process.env.TRANSLATE_BACKEND || '').trim().toLowerCase() === 'off';
-    return send(['🌐 <b>Перевод</b>', '', `Сейчас: <b>недоступен</b> — ${off
+    const want = String(process.env.TRANSLATE_BACKEND || '').trim().toLowerCase();
+    if (want !== 'api' && want !== 'off') {
+      return send('🌐 <b>Перевода нет</b>\n\nСообщения и ответы идут по-русски, как написаны. Если очень нужно, владелец сервера может включить ' +
+        'перевод строкой <code>TRANSLATE_BACKEND=auto</code> в <code>/etc/claude-tg-bot.env</code> (Haiku по подписке или DeepSeek по ключу).');
+    }
+    return send(['🌐 <b>Перевод</b>', '', `Сейчас: <b>недоступен</b> — ${want === 'off'
       ? 'отключён настройкой сервера <code>TRANSLATE_BACKEND=off</code>'
       : 'выбран перевод по ключу, а ключа нет (<code>DEEPSEEK_API_KEY</code> в <code>/etc/claude-tg-bot.env</code>)'}.`,
       '', intro].join('\n'));
@@ -2625,7 +2630,7 @@ function runGit(action) {
   });
 }
 
-const HELP =
+const HELP_FULL =
 `🤖 <b>Claude Code в Telegram</b>
 
 Пишите задачу текстом — она уйдёт в Claude Code в активном проекте. Контекст сохраняется сам: чтобы продолжить разговор, просто напишите следующее сообщение, ничего нажимать не нужно. Пока Claude занят, новые сообщения встают в очередь и уйдут одной задачей.
@@ -2657,6 +2662,8 @@ const HELP =
 
 <b>Gemini</b>
 Если на сервере задан ключ Google Cloud (GEMINI_KEY_FILE), в /model появляются модели Gemini. Беседа общая с Claude: переключились — и Gemini видит всю историю проекта, правит файлы и запускает команды теми же инструментами; вернулись на Claude — он видит, что сделал Gemini. Удобно, когда лимит подписки кончился. Оплата — деньгами Google Cloud, а не подпиской; расход и потолок на сутки — в /limits.`;
+// Раздел про перевод показываем, только если перевод на сервере включён
+const helpText = () => trBackend() === 'none' ? HELP_FULL.replace(/<b>Перевод<\/b>\n[^\n]*\n\n/, '') : HELP_FULL;
 
 /** /plan: включает режим плана, повторный вызов возвращает разработку. */
 function cmdPlan() {
@@ -3070,13 +3077,13 @@ async function route(text) {
   switch (cmd) {
     case '/start':
       // заодно убираем нижнюю клавиатуру, если она осталась от прошлых версий
-      return send(`👋 <b>Готов к работе</b>\n\n${HELP}`, { reply_markup: noKeyboard });
+      return send(`👋 <b>Готов к работе</b>\n\n${helpText()}`, { reply_markup: noKeyboard });
     case '/project': return cmdProject(arg);
     case '/newproject': return cmdNewProject(arg);
     case '/model': return screenModel();
     case '/plan': return cmdPlan();
     // Убраны из меню и справки (ими не пользовались), но набранные вручную работают
-    case '/help': return send(HELP);
+    case '/help': return send(helpText());
     case '/status': return screenStatus();
     case '/warm': return screenWarm();
     case '/git': return screenGit();

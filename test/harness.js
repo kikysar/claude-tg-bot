@@ -29,6 +29,7 @@ env.FAKE_LOG = path.join(tmp, 'fake.log');
 env.FAKE_COLD = path.join(tmp, 'cold.flag');
 env.FAKE_SLOW = path.join(tmp, 'slow.flag');
 env.FAKE_RATE = path.join(tmp, 'rate.json');
+env.TRANSLATE_BACKEND = 'auto';                           // перевод по умолчанию выключен; его проверки идут со включённым
 env.GIGA_AUTOINSTALL = '0';                               // установку GigaAM в проверках не запускаем
 env.BACKUP_OFF = '1';                                     // автокопия по часам в проверках не нужна, /backup вызываем сами
 env.CLAUDE_HOME = path.join(tmp, 'claude-home');
@@ -1276,9 +1277,9 @@ let c14r = 0;
   c14 = calls.length;
   text('/status');
   await waitFor('статус при отключении', () => textsFrom(c14).some((t) => t.includes('Состояние')));
-  check('TRANSLATE_BACKEND=off: экран и статус говорят, что отключено на сервере, перевод не включился',
-        lastWith('Состояние').payload.text.includes('отключён на сервере') && st().translate === false && trRuns.length === 0, st().translate);
-  delete env.TRANSLATE_BACKEND;
+  check('TRANSLATE_BACKEND=off: экран говорит, что отключено на сервере, в статусе строки про перевод нет, перевод не включился',
+        !lastWith('Состояние').payload.text.includes('Перевод:') && st().translate === false && trRuns.length === 0, st().translate);
+  env.TRANSLATE_BACKEND = 'auto';
   env.TRANSLATE_API_KEY = keys.t; env.DEEPSEEK_API_KEY = keys.d;
 
   // включение и обычная задача
@@ -1458,7 +1459,7 @@ let c14r = 0;
 
   // ═══════════════════════════════════════════════════════════════════════════════════
   out('15. Перевод через Haiku по подписке (ключа нет, настраивать ничего не нужно)');
-  delete env.TRANSLATE_API_KEY; delete env.DEEPSEEK_API_KEY; delete env.TRANSLATE_BACKEND;
+  delete env.TRANSLATE_API_KEY; delete env.DEEPSEEK_API_KEY; env.TRANSLATE_BACKEND = 'auto';
   // Таймауты переводчика (30–60 с) при ускорении в 2000 раз стали бы 15–30 мс — меньше, чем нужно настоящему процессу-двойнику
   // на запуск и ответ при загруженном цикле событий. Здесь ускорение меньше; паузы после сбоев считаются по Date.now(), им это не мешает.
   timerSpeed = 200;
@@ -1524,7 +1525,7 @@ let c14r = 0;
      'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS', 'DISABLE_TELEMETRY', 'DISABLE_AUTOUPDATER'].every((k) => E[k] === '1'));
   check('процессу переводчика бот сам ставит oom_score_adj 700: при нехватке памяти убьют его, а не беседу',
     oomWrites.length >= 2 && oomWrites.every((w) => w.data === '700') && oomWrites.some((w) => w.p === `/proc/${trRuns[r15].pid}/oom_score_adj`), oomWrites);
-  delete env.TRANSLATE_BACKEND; delete env.TRANSLATE_API_KEY; delete env.DEEPSEEK_API_KEY;
+  env.TRANSLATE_BACKEND = 'auto'; delete env.TRANSLATE_API_KEY; delete env.DEEPSEEK_API_KEY;
   check('ключа нет — Haiku по подписке, настройки не нужны', (await statusLine()).includes('Перевод: <b>выключен</b> • Haiku по подписке'));
 
   // ── экран и включение ──
