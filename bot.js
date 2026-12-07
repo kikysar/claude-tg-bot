@@ -11,6 +11,7 @@
 const https = require('https');
 const { spawn, execFile } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { performance } = require('perf_hooks');
@@ -46,9 +47,11 @@ const WHISPER_LANG = process.env.WHISPER_LANG || 'ru';   // 'auto' — на 4–
 // Основной движок — GigaAM v3 (Сбер, MIT) через onnx-asr на CPU: русскую речь, числа и названия слышит заметно
 // точнее whisper, ставит знаки препинания и идёт в разы быстрее. Whisper остаётся запасным на случай сбоя.
 // STT_ENGINE=whisper в окружении службы возвращает только whisper.
-const GIGA_PY = path.join(STT_DIR, 'gigaam-venv', 'bin', 'python');
+const GIGA_VENV = path.join(STT_DIR, 'gigaam-venv');
+const GIGA_PY = path.join(GIGA_VENV, 'bin', 'python');
 const GIGA_SCRIPT = path.join(STT_DIR, 'giga_asr.py');
-const gigaReady = () => process.env.STT_ENGINE !== 'whisper' && fs.existsSync(GIGA_PY) && fs.existsSync(GIGA_SCRIPT);
+const GIGA_MARK = path.join(GIGA_VENV, '.ready');   // ставится после успешной установки и пробного запуска
+const gigaReady = () => process.env.STT_ENGINE !== 'whisper' && fs.existsSync(GIGA_PY) && fs.existsSync(GIGA_SCRIPT) && fs.existsSync(GIGA_MARK);
 const whisperReady = () => fs.existsSync(WHISPER_BIN) && fs.existsSync(WHISPER_MODEL);
 const LONG_AUDIO_S = 120;            // длиннее — быстрая base, иначе ждать дольше самой задачи
 const VOICE_MAX = 20 * 1024 * 1024;  // больше Telegram ботам всё равно не отдаёт
@@ -83,7 +86,7 @@ const NO_AGENT_ENV = {
   CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: '1',
 };
 
-const BOT_VERSION = '2026-12-07.2';
+const BOT_VERSION = '2026-12-07.3';
 
 // Режим плана: тот же английский для экономии, что и у остальных подсказок
 const PLAN_EN = 'Plan mode: change nothing and run no command that modifies anything. Study the code and data, then give a ' +
@@ -92,7 +95,7 @@ const PLAN_EN = 'Plan mode: change nothing and run no command that modifies anyt
 
 /** «Что нового» после обновления: про перевод — по тому, включён ли он на самом деле. */
 function whatsNew() {
-  const head = '♻️ <b>Бот обновлён</b>\n\n🗜 <b>Сжатие контекста:</b> под каждым ответом и в /status есть кнопка «Сжать контекст» (на ней видно текущий объём), работает и команда /compact.\n📏 <b>Окно контекста — 200к:</b> беседа сжимается сама ближе к 170к токенов. Учтите: чем длиннее беседа, тем дороже каждое сообщение.\n📂 <b>/project</b> показывает только проекты с беседами, остальные папки — по кнопке «Остальные папки».\n🎙 Голосовые распознаёт GigaAM от Сбера (whisper — запасной).\n\n';
+  const head = '♻️ <b>Бот обновлён</b>\n\n🗜 <b>Сжатие контекста:</b> под каждым ответом и в /status есть кнопка «Сжать контекст» (на ней видно текущий объём), работает и команда /compact.\n📏 <b>Окно контекста — 200к:</b> беседа сжимается сама ближе к 170к токенов. Учтите: чем длиннее беседа, тем дороже каждое сообщение.\n📂 <b>/project</b> показывает только проекты с беседами, остальные папки — по кнопке «Остальные папки».\n🎙 Голосовые распознаёт GigaAM от Сбера (whisper — запасной). Если GigaAM ещё не стоит, бот сам скачает его в фоне, около 0,5 ГБ: напишу, когда будет готов.\n\n';
   if (!translateOn() || state.trAnnounced) {
     return head.trim();
   }
@@ -3362,9 +3365,9 @@ function sweepUploads() {
 const rm = (...files) => { for (const f of files) if (f) fs.rm(f, { force: true }, () => {}); };
 
 /** Запуск внешней программы; в ошибке — хвост её stderr. Таймаут Node принимает только целым. */
-function run(bin, args, timeout) {
+function run(bin, args, timeout, env) {
   return new Promise((resolve, reject) => {
-    execFile(bin, args, { timeout: Math.ceil(timeout), maxBuffer: 8 << 20 }, (err, stdout, stderr) => {
+    execFile(bin, args, { timeout: Math.ceil(timeout), maxBuffer: 8 << 20, ...(env ? { env: { ...process.env, ...env } } : {}) }, (err, stdout, stderr) => {
       if (!err) return resolve(String(stdout || ''));
       const tail = String(stderr || '').trim().split('\n').slice(-2).join(' ');
       reject(new Error(`${path.basename(bin)}: ${tail || err.message}`.slice(0, 300)));
@@ -3374,6 +3377,74 @@ function run(bin, args, timeout) {
 
 const ffmpeg = (args, timeout = 120000) =>
   run(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', ...args], timeout);
+
+// ── Автоустановка GigaAM ──────────────────────────────────────────────────────
+// Если ffmpeg для голоса уже есть, а GigaAM нет, бот сам ставит его в фоне: venv + onnx-asr + модель (~0,5 ГБ).
+// Пока идёт установка, голос распознаёт whisper. Права root не нужны, всё лежит в STT_DIR.
+// Отключить: GIGA_AUTOINSTALL=0 или STT_ENGINE=whisper в /etc/claude-tg-bot.env.
+const GIGA_SRC = path.join(__dirname, 'giga_asr.py');
+const GIGA_RETRY_MS = 6 * 3600e3, GIGA_MAX_TRIES = 5, GIGA_MIN_FREE = 2 * 1024 ** 3;
+let gigaBusy = false;
+
+/** Пробный запуск GigaAM на секунде тишины: модель берётся из кэша, сети не нужно. */
+async function gigaSmoke() {
+  const wav = path.join(os.tmpdir(), `giga-smoke-${process.pid}.wav`);
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0); h.writeUInt32LE(36 + 32000, 4); h.write('WAVEfmt ', 8); h.writeUInt32LE(16, 16);
+  h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22); h.writeUInt32LE(16000, 24); h.writeUInt32LE(32000, 28);
+  h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36); h.writeUInt32LE(32000, 40);
+  fs.writeFileSync(wav, Buffer.concat([h, Buffer.alloc(32000)]));
+  try { await run(GIGA_PY, [GIGA_SCRIPT, wav], 180000); } finally { rm(wav); }
+}
+
+async function ensureGiga() {
+  if (gigaBusy || process.env.STT_ENGINE === 'whisper' || process.env.GIGA_AUTOINSTALL === '0') return;
+  if (!fs.existsSync(GIGA_SRC) || !fs.existsSync(FFMPEG_BIN)) return;     // голос не настроен — ставить нечему
+  const g = state.giga = state.giga || { tries: 0, at: 0 };
+  gigaBusy = true;
+  let fresh = false;
+  try {
+    fs.mkdirSync(STT_DIR, { recursive: true });
+    // Скрипт обновляем при каждом запуске: правки giga_asr.py доезжают вместе с ботом
+    if (!fs.existsSync(GIGA_SCRIPT) || !fs.readFileSync(GIGA_SCRIPT).equals(fs.readFileSync(GIGA_SRC))) {
+      fs.copyFileSync(GIGA_SRC, GIGA_SCRIPT);
+    }
+    if (fs.existsSync(GIGA_MARK)) return;
+    // Поставлено вручную по README (метки ещё нет): проверяем и принимаем как есть
+    if (fs.existsSync(GIGA_PY)) {
+      try { await gigaSmoke(); fs.writeFileSync(GIGA_MARK, new Date().toISOString()); log('INFO', 'GigaAM уже стоял, проверен'); return; }
+      catch (e) { log('WARN', `GigaAM стоит, но не работает, ставлю заново: ${e.message}`); }
+    }
+    if (g.tries >= GIGA_MAX_TRIES || (g.at && Date.now() - g.at < GIGA_RETRY_MS)) return;
+    const t0 = Date.now();
+    const free = (() => { try { const f = fs.statfsSync(STT_DIR); return f.bavail * f.bsize; } catch { return Infinity; } })();
+    if (free < GIGA_MIN_FREE) throw new Error(`мало места на диске: свободно ${(free / 1024 ** 3).toFixed(1)} ГБ, нужно 2`);
+    log('INFO', 'Ставлю GigaAM в фоне (venv, onnx-asr, модель)');
+    const nice = (bin, args, ms, env) => run('nice', ['-n', '10', bin, ...args], ms, env);
+    fresh = true;
+    fs.rmSync(GIGA_VENV, { recursive: true, force: true });
+    await nice('python3', ['-m', 'venv', GIGA_VENV], 120000);
+    await nice(path.join(GIGA_VENV, 'bin', 'pip'),
+      ['install', '--no-cache-dir', '--disable-pip-version-check', 'onnx-asr[cpu,hub]'], 15 * 60000);
+    await nice(GIGA_PY, ['-c', 'import onnx_asr; onnx_asr.load_model("gigaam-v3-e2e-rnnt", quantization="int8"); onnx_asr.load_vad("silero")'],
+      20 * 60000, { HF_HOME: path.join(STT_DIR, 'hf'), HF_HUB_OFFLINE: '0' });
+    await gigaSmoke();
+    fs.writeFileSync(GIGA_MARK, new Date().toISOString());
+    state.giga = { tries: 0, at: 0 }; saveState();
+    log('INFO', 'GigaAM установлен', { секунд: Math.round((Date.now() - t0) / 1000) });
+    await send('🎙 <b>GigaAM установлен</b>\n\nГолосовые теперь распознаёт GigaAM от Сбера: точнее на русском, со знаками препинания и быстрее. ' +
+      'Whisper остался запасным.').catch(() => {});
+  } catch (e) {
+    g.tries = (g.tries || 0) + 1; g.at = Date.now(); saveState();
+    if (fresh) fs.rmSync(GIGA_VENV, { recursive: true, force: true });   // половинчатую установку не оставляем
+    log('WARN', `Не удалось поставить GigaAM (попытка ${g.tries} из ${GIGA_MAX_TRIES}): ${e.message}`);
+    if (g.tries === 1) {
+      const hint = /ensurepip|venv/i.test(e.message) ? '\n\nНужен пакет python3-venv: <code>apt install python3-venv</code>.' : '';
+      await send(`⚠️ <b>GigaAM не установился</b>, голос пока распознаёт whisper.\n\n<code>${esc(String(e.message).slice(0, 300))}</code>${hint}\n\n` +
+        `Повторю через 6 часов (не больше ${GIGA_MAX_TRIES} раз).`).catch(() => {});
+    }
+  } finally { gigaBusy = false; }
+}
 
 /** Вписать в квадрат side×side, мелкое не растягивая. */
 const fit = (side) => `scale='min(${side},iw)':'min(${side},ih)'` +
@@ -3838,5 +3909,7 @@ process.on('uncaughtException', (e) => log('ERROR', `Необработанно�
       `<i>Системная инструкция Claude поменялась, поэтому первое сообщение перепишет кэш беседы${ctx ? ` (≈ ${kTok(ctx * 2)})` : ''}. ` +
       `Дешевле начать новую беседу — /new.</i>`).catch(() => {});
   }
+  ensureGiga().catch((e) => log('WARN', `GigaAM: ${e.message}`));
+  setInterval(() => ensureGiga().catch(() => {}), GIGA_RETRY_MS + 60000).unref();
   poll();
 })();

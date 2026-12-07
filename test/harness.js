@@ -29,6 +29,7 @@ env.FAKE_LOG = path.join(tmp, 'fake.log');
 env.FAKE_COLD = path.join(tmp, 'cold.flag');
 env.FAKE_SLOW = path.join(tmp, 'slow.flag');
 env.FAKE_RATE = path.join(tmp, 'rate.json');
+env.GIGA_AUTOINSTALL = '0';                               // установку GigaAM в проверках не запускаем
 env.BACKUP_OFF = '1';                                     // автокопия по часам в проверках не нужна, /backup вызываем сами
 env.CLAUDE_HOME = path.join(tmp, 'claude-home');
 env.FAKE_GONE = path.join(tmp, 'gone.txt');            // номера бесед, файлов которых «на сервере уже нет»

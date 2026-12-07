@@ -127,22 +127,11 @@ bash models/download-ggml-model.sh base
 
 Для ARM-сервера замените `amd64` на `arm64` в ссылке на ffmpeg. Язык по умолчанию русский, меняется через `WHISPER_LANG` в `/etc/claude-tg-bot.env`. После изменения настроек выполните `systemctl restart claude-tg-bot`.
 
-### Точнее на русском: GigaAM (необязательно)
+### Точнее на русском: GigaAM (ставится сам)
 
-Если рядом с whisper поставить GigaAM v3 от Сбера (MIT, на CPU, без ключей), бот будет распознавать им: русские слова и числа выходят точнее, знаки препинания расставлены, работает в разы быстрее. При сбое или если GigaAM не установлен, бот сам переходит на whisper. `STT_ENGINE=whisper` в `/etc/claude-tg-bot.env` возвращает только whisper.
+Если ffmpeg для голоса уже стоит, бот при запуске сам, в фоне и без root, ставит GigaAM v3 от Сбера (MIT, на CPU, без ключей): venv, `onnx-asr` и модель, около 0,5 ГБ в `/var/lib/claude-tg-bot/stt`. Когда всё готово, бот пишет вам в Telegram. Пока идёт установка, голос распознаёт whisper, и он же остаётся запасным при сбое. GigaAM точнее на русских словах и числах, ставит знаки препинания и работает в разы быстрее.
 
-```bash
-sudo -iu claudebot bash -c '
-set -e
-D=/var/lib/claude-tg-bot/stt
-python3 -m venv $D/gigaam-venv
-$D/gigaam-venv/bin/pip install onnx-asr[cpu,hub] numpy
-cp /opt/claude-tg-bot/giga_asr.py $D/giga_asr.py
-HF_HOME=$D/hf $D/gigaam-venv/bin/python -c "import onnx_asr; onnx_asr.load_model(\"gigaam-v3-e2e-rnnt\", quantization=\"int8\"); onnx_asr.load_vad(\"silero\")"
-'
-```
-
-Последняя команда один раз скачивает модель в кэш, дальше распознавание идёт без интернета.
+Нужны python3 с модулем venv (на Debian и Ubuntu: `apt install python3-venv`), 2 ГБ свободного места и доступ к PyPI и huggingface.co. Если не вышло, бот напишет причину и повторит через 6 часов (до 5 раз). `STT_ENGINE=whisper` или `GIGA_AUTOINSTALL=0` в `/etc/claude-tg-bot.env` отключают GigaAM или только автоустановку.
 
 ## Перевод на английский (включён по умолчанию)
 
